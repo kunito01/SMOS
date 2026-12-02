@@ -23,7 +23,7 @@ import {
   writeGoogleCalendarSettings,
   type GoogleCalendarStatus
 } from "@/lib/integrations/google-calendar";
-import { GOOGLE_CALENDAR_SCOPE, googleTokenOmitsScope } from "@/lib/integrations/google-auth";
+import { GOOGLE_CALENDAR_SCOPES, googleTokenOmitsScope } from "@/lib/integrations/google-auth";
 import { GOOGLE_DRIVE_SCOPE } from "@/lib/storage/google-drive/google-drive-client";
 import { readGoogleSignInTokenRelaxed } from "@/lib/integrations/google-signin";
 import { bindGoogleServicesFromSignIn, reconnectGoogleServices } from "@/lib/integrations/google-services";
@@ -125,18 +125,16 @@ export function GoogleCalendarSyncCard({
   // again outside the click.
   const refreshViaSignIn = async (): Promise<GoogleCalendarStatus> => {
     const token = readGoogleSignInTokenRelaxed();
-    if (
+    const binding = (
       !token ||
-      googleTokenOmitsScope(token, GOOGLE_CALENDAR_SCOPE) ||
+      status.state === "reconnect" ||
+      GOOGLE_CALENDAR_SCOPES.some((scope) => googleTokenOmitsScope(token, scope)) ||
       googleTokenOmitsScope(token, GOOGLE_DRIVE_SCOPE)
-    ) {
-      // One popup, still the Google sign-in, when the grant left a service out
-      // or there is no token left. A cached full grant never opens Google UI.
-      await reconnectGoogleServices(workspaceId);
-    } else {
-      await bindGoogleServicesFromSignIn(workspaceId, token);
+    ) ? await reconnectGoogleServices(workspaceId) : await bindGoogleServicesFromSignIn(workspaceId, token);
+    if (!binding.calendar && getGoogleCalendarStatus().state === "error") {
+      return getGoogleCalendarStatus();
     }
-    if (!hasGoogleAccessToken(workspaceId)) {
+    if (!binding.calendar || !hasGoogleAccessToken(workspaceId)) {
       return { state: "reconnect", message: t("googleCalendarScopeMissing") };
     }
     return syncGoogleCalendar(workspaceId, { mode: "silent" });

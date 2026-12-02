@@ -3,7 +3,9 @@
 import { integrationsApi, projectsApi } from "@/lib/api";
 import { getActiveMockDatabaseWorkspaceId } from "@/lib/api/mock-persistence";
 import {
+  GOOGLE_CALENDAR_LIST_SCOPE,
   GOOGLE_CALENDAR_SCOPE,
+  GOOGLE_CALENDAR_SCOPES,
   GoogleAuthError,
   googleTokenOmitsScope,
   preloadGoogleIdentity,
@@ -37,8 +39,8 @@ import { isWorkspaceSyncConflictError } from "@/lib/storage/workspace-write-guar
  *
  * Runs entirely in the browser: Google Identity Services hands us a short-lived
  * access token, and we write project phases, deliverables, and releases into a
- * dedicated secondary calendar that SMOS creates. Event ids are derived from the
- * SMOS entity ids, so re-syncing updates in place and never duplicates. The
+ * dedicated secondary calendar that SMOS creates or rediscovers by name.
+ * Event ids are derived from the SMOS entity ids, so re-syncing updates in place. The
  * calendar binding lives in the synced workspace database, so every device
  * reuses the same calendar; only the OAuth token and the incremental-sync cache
  * stay on the device.
@@ -168,8 +170,9 @@ export const requestGoogleAccessToken = async (
   return requestGoogleToken({
     storageKey: tokenKey(workspaceId),
     clientId,
-    scope: GOOGLE_CALENDAR_SCOPE,
+    scope: GOOGLE_CALENDAR_SCOPES.join(" "),
     mode,
+    ensureScopes: GOOGLE_CALENDAR_SCOPES,
     consentGranted: settings.consentGranted || Boolean(settings.connectedAt),
     ignoreCache: options.ignoreCache,
     allowStaleOnFailure: options.ignoreCache ? false : undefined,
@@ -238,7 +241,10 @@ const apiFetch = async (token: string, path: string, init: RequestInit = {}, att
     }
     const retryable =
       response.status === 429 || response.status >= 500 || (response.status === 403 && RETRYABLE_REASONS.has(reason));
-    if (retryable && attempt < 2) {
+    // Calendar creation has no client-supplied ID. A failed response could
+    // follow a successful insert, so the next sync must look up the name first.
+    const creatingCalendar = path === "/calendars" && init.method === "POST";
+    if (retryable && !creatingCalendar && attempt < 2) {
       await sleep(1_200 * (attempt + 1));
       return apiFetch(token, path, init, attempt + 1);
     }
@@ -254,20 +260,96 @@ const apiFetch = async (token: string, path: string, init: RequestInit = {}, att
   return (await response.json()) as unknown;
 };
 
-/** Verifies the bound calendar still exists, or creates the dedicated one. */
-const ensureGoogleCalendar = async (token: string, existingCalendarId: string) => {
-  if (existingCalendarId) {
+const canAccessCalendar = async (token: string, calendarId: string) => {
+  try {
+    await apiFetch(token, `/calendars/${encodeURIComponent(calendarId)}`);
+    return true;
+  } catch (error) {
+    if (
+      error instanceof GoogleCalendarApiError &&
+      (error.status === 404 || error.status === 410 || (error.status === 403 && error.reason === "forbidden"))
+    ) {
+      return false;
+    }
+    throw error;
+  }
+};
+
+type CalendarListEntry = {
+  id: string;
+  summary?: string;
+  accessRole?: string;
+  primary?: boolean;
+  deleted?: boolean;
+};
+
+type CalendarListPage = { items?: CalendarListEntry[]; nextPageToken?: string };
+
+const findGoogleCalendarByName = async (token: StoredToken) => {
+  const consentRequired = () => new GoogleAuthError(
+    "Reconnect Google Calendar and allow read-only access to your calendar list.",
+    true
+  );
+  if (googleTokenOmitsScope(token, GOOGLE_CALENDAR_LIST_SCOPE)) {
+    throw consentRequired();
+  }
+
+  const matchingCalendars: CalendarListEntry[] = [];
+  const query = new URLSearchParams({
+    maxResults: "250",
+    showHidden: "true",
+    fields: "nextPageToken,items(id,summary,accessRole,primary,deleted)"
+  });
+  do {
+    let page: CalendarListPage;
     try {
-      await apiFetch(token, `/calendars/${encodeURIComponent(existingCalendarId)}`);
-      return existingCalendarId;
+      page = (await apiFetch(token.accessToken, `/users/me/calendarList?${query}`)) as CalendarListPage;
     } catch (error) {
-      if (!(error instanceof GoogleCalendarApiError) || (error.status !== 404 && error.status !== 410)) {
-        throw error;
+      if (
+        error instanceof GoogleCalendarApiError && error.status === 403 &&
+        (error.reason === "insufficientPermissions" || error.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+      ) {
+        throw consentRequired();
       }
+      throw error;
+    }
+    matchingCalendars.push(...(page.items ?? []).filter((entry) =>
+      entry.summary === CALENDAR_SUMMARY && !entry.deleted
+    ));
+    if (!page.nextPageToken) {
+      break;
+    }
+    query.set("pageToken", page.nextPageToken);
+  } while (true);
+
+  // Use a stable choice across devices if the account already has duplicates.
+  const candidateIds = matchingCalendars.filter((entry) =>
+    !entry.primary && entry.id && (entry.accessRole === "owner" || entry.accessRole === "writer")
+  ).map((entry) => entry.id).sort();
+  for (const id of candidateIds) {
+    if (await canAccessCalendar(token.accessToken, id)) {
+      return id;
+    }
+  }
+  if (matchingCalendars.length) {
+    throw new Error(`Google Calendar already has a calendar named “${CALENDAR_SUMMARY}”, but SMOS cannot write to it.`);
+  }
+  return "";
+};
+
+const ensureGoogleCalendar = async (token: StoredToken, knownIds: string[]) => {
+  for (const id of new Set(knownIds.filter(Boolean))) {
+    if (await canAccessCalendar(token.accessToken, id)) {
+      return id;
     }
   }
 
-  const created = (await apiFetch(token, "/calendars", {
+  const found = await findGoogleCalendarByName(token);
+  if (found) {
+    return found;
+  }
+
+  const created = (await apiFetch(token.accessToken, "/calendars", {
     method: "POST",
     body: JSON.stringify({ summary: CALENDAR_SUMMARY })
   })) as { id?: string };
@@ -295,17 +377,15 @@ const isTransientCalendarFailure = (error: unknown) => {
 
 /**
  * Resolves the calendar for this workspace + client: the synced workspace
- * binding wins, a pre-binding device-local id is migrated into it, and only
- * when neither exists is a new calendar created.
+ * binding wins, then a device-local ID, then a calendar found by name.
  */
-const resolveCalendarBinding = async (workspaceId: string, clientId: string, token: string) => {
+const bindCalendar = async (workspaceId: string, clientId: string, token: StoredToken) => {
   const settings = readGoogleCalendarSettings(workspaceId);
   if (settings.pushDisabled) {
     return { calendarId: settings.calendarId, calendarChanged: false };
   }
   const link = await integrationsApi.getGoogleCalendarLink(clientId);
-  const candidate = link?.calendarId || settings.calendarId;
-  const calendarId = await ensureGoogleCalendar(token, candidate);
+  const calendarId = await ensureGoogleCalendar(token, [link?.calendarId ?? "", settings.calendarId]);
   // The user may have turned push off while the calendar request was in flight.
   if (readGoogleCalendarSettings(workspaceId).pushDisabled) {
     return { calendarId: settings.calendarId, calendarChanged: false };
@@ -334,6 +414,26 @@ const resolveCalendarBinding = async (workspaceId: string, clientId: string, tok
   return { calendarId, calendarChanged };
 };
 
+const bindingsInFlight = new Map<string, ReturnType<typeof bindCalendar>>();
+
+const resolveCalendarBinding = (workspaceId: string, clientId: string, token: StoredToken) => {
+  const key = `${workspaceId}:${clientId}`;
+  const existing = bindingsInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+  const bind = () => bindCalendar(workspaceId, clientId, token);
+  const withBrowserLock = async () => {
+    if (typeof navigator !== "undefined" && navigator.locks) {
+      return await navigator.locks.request("smos:google-calendar-binding", bind);
+    }
+    return bind();
+  };
+  const pending = withBrowserLock().finally(() => bindingsInFlight.delete(key));
+  bindingsInFlight.set(key, pending);
+  return pending;
+};
+
 type CalendarEventPayload = {
   id: string;
   summary: string;
@@ -342,7 +442,7 @@ type CalendarEventPayload = {
   end: { date: string };
   status: "confirmed";
   transparency: "transparent";
-  extendedProperties: { private: { smosKey: string } };
+  extendedProperties: { private: { smosKey: string; smosWorkspaceId: string } };
 };
 
 const isDateKey = (value: string | undefined): value is string => /^\d{4}-\d{2}-\d{2}$/.test(value ?? "");
@@ -361,7 +461,7 @@ const sha256Hex = async (value: string) => {
 /** Google event ids must match [a-v0-9]{5,1024}; hex output fits inside that alphabet. */
 const eventIdFor = async (smosKey: string) => `smos${await sha256Hex(smosKey)}`;
 
-const buildProjectEvents = async (project: Project): Promise<CalendarEventPayload[]> => {
+const buildProjectEvents = async (project: Project, workspaceId: string): Promise<CalendarEventPayload[]> => {
   const events: CalendarEventPayload[] = [];
   const projectUrl = `${window.location.origin}${withBasePath(projectPath(project.id))}`;
   const push = async (
@@ -379,7 +479,7 @@ const buildProjectEvents = async (project: Project): Promise<CalendarEventPayloa
       end: { date: nextDay(endDateInclusive < startDate ? startDate : endDateInclusive) },
       status: "confirmed",
       transparency: "transparent",
-      extendedProperties: { private: { smosKey: key } }
+      extendedProperties: { private: { smosKey: key, smosWorkspaceId: workspaceId } }
     });
   };
 
@@ -422,17 +522,18 @@ const buildProjectEvents = async (project: Project): Promise<CalendarEventPayloa
   return events;
 };
 
-const hashEvent = (event: Pick<CalendarEventPayload, "summary" | "description" | "start" | "end">) =>
-  JSON.stringify([event.summary, event.description, event.start.date, event.end.date]);
+const hashEvent = (event: Pick<CalendarEventPayload, "summary" | "description" | "start" | "end">, workspaceId: string) =>
+  JSON.stringify([event.summary, event.description, event.start.date, event.end.date, workspaceId]);
 
-/** Fresh devices rebuild the incremental cache from the calendar itself instead of re-pushing everything. */
-const readCalendarEventHashes = async (token: string, calendarPath: string) => {
+/** Recover this workspace's cache without claiming events synced by another workspace. */
+const readCalendarEventHashes = async (token: string, calendarPath: string, workspaceId: string) => {
   const found: Record<string, string> = {};
   let pageToken = "";
   do {
     const query = new URLSearchParams({
       maxResults: "2500",
       showDeleted: "false",
+      privateExtendedProperty: `smosWorkspaceId=${workspaceId}`,
       fields: "nextPageToken,items(id,summary,description,start,end)"
     });
     if (pageToken) {
@@ -449,7 +550,7 @@ const readCalendarEventHashes = async (token: string, calendarPath: string) => {
           description: item.description ?? "",
           start: { date: item.start?.date ?? "" },
           end: { date: item.end?.date ?? "" }
-        });
+        }, workspaceId);
       }
     }
     pageToken = page.nextPageToken ?? "";
@@ -501,7 +602,9 @@ const runSync = async (
   const knownCount = Object.keys(settings.syncedEvents).length;
   let token: StoredToken;
   try {
-    token = await requestGoogleAccessToken(workspaceId, settings.clientId, mode);
+    token = await requestGoogleAccessToken(workspaceId, settings.clientId, mode, {
+      ignoreCache: mode === "interactive" && latestStatus.state === "reconnect"
+    });
   } catch (error) {
     // A timed-out silent refresh is not a signed-out calendar. Keep the token
     // and surface a retryable error instead of asking the user to log in again.
@@ -519,7 +622,12 @@ const runSync = async (
 
   try {
     assertWorkspaceStillActive(workspaceId);
-    const { calendarId, calendarChanged } = await resolveCalendarBinding(workspaceId, settings.clientId, token.accessToken);
+    const { calendarId, calendarChanged } = await resolveCalendarBinding(workspaceId, settings.clientId, token);
+    if (!calendarId || readGoogleCalendarSettings(workspaceId).pushDisabled) {
+      const status: GoogleCalendarStatus = { state: "idle" };
+      publishStatus(status);
+      return status;
+    }
     const calendarPath = `/calendars/${encodeURIComponent(calendarId)}/events`;
 
     assertWorkspaceStillActive(workspaceId);
@@ -531,7 +639,7 @@ const runSync = async (
       if (project.isExample || project.archivedAt) {
         continue;
       }
-      for (const event of await buildProjectEvents(project)) {
+      for (const event of await buildProjectEvents(project, workspaceId)) {
         desired.set(event.id, event);
       }
     }
@@ -539,12 +647,12 @@ const runSync = async (
     const localCache = calendarChanged ? {} : readGoogleCalendarSettings(workspaceId).syncedEvents;
     const previous = Object.keys(localCache).length
       ? { ...localCache }
-      : await readCalendarEventHashes(token.accessToken, calendarPath);
+      : await readCalendarEventHashes(token.accessToken, calendarPath, workspaceId);
     const next: Record<string, string> = {};
     const failures: string[] = [];
 
     for (const [id, event] of desired) {
-      const hash = hashEvent(event);
+      const hash = hashEvent(event, workspaceId);
       if (previous[id] === hash) {
         next[id] = hash;
         continue;
@@ -554,8 +662,19 @@ const runSync = async (
           await apiFetch(token.accessToken, calendarPath, { method: "POST", body: JSON.stringify(event) });
         } catch (error) {
           if (error instanceof GoogleCalendarApiError && error.status === 409) {
+            const eventPath = `${calendarPath}/${id}`;
+            const existing = (await apiFetch(token.accessToken, `${eventPath}?fields=extendedProperties`).catch((lookupError) => {
+              if (lookupError instanceof GoogleCalendarApiError && (lookupError.status === 404 || lookupError.status === 410)) {
+                return null;
+              }
+              throw lookupError;
+            })) as { extendedProperties?: { private?: { smosWorkspaceId?: string } } } | null;
+            const owner = existing?.extendedProperties?.private?.smosWorkspaceId;
+            if (owner && owner !== workspaceId) {
+              throw new Error("This Google Calendar event belongs to another SMOS workspace");
+            }
             // PATCH leaves Google's sequence number alone and un-cancels an event the user removed.
-            await apiFetch(token.accessToken, `${calendarPath}/${id}`, {
+            await apiFetch(token.accessToken, eventPath, {
               method: "PATCH",
               body: JSON.stringify(event)
             });
@@ -605,6 +724,11 @@ const runSync = async (
     publishStatus(status);
     return status;
   } catch (error) {
+    if (error instanceof GoogleAuthError && error.interactive) {
+      const status: GoogleCalendarStatus = { state: "reconnect", message: error.message, eventCount: knownCount };
+      publishStatus(status);
+      return status;
+    }
     if (error instanceof GoogleCalendarApiError && error.status === 401) {
       if (!authRetried) {
         try {
@@ -718,7 +842,10 @@ export const adoptGoogleSignInTokenForCalendar = (
     return hasGoogleAccessToken(workspaceId);
   }
   const current = readToken(workspaceId);
-  if (!current || current.expiresAt < token.expiresAt) {
+  if (!current || current.expiresAt < token.expiresAt || (
+    googleTokenOmitsScope(current, GOOGLE_CALENDAR_LIST_SCOPE) &&
+    !googleTokenOmitsScope(token, GOOGLE_CALENDAR_LIST_SCOPE)
+  )) {
     writeToken(workspaceId, token);
   }
   const settings = readGoogleCalendarSettings(workspaceId);
@@ -759,10 +886,16 @@ export const bindGoogleCalendarFromSignIn = async (workspaceId: string, token: G
     return false;
   }
   try {
-    await resolveCalendarBinding(workspaceId, clientId, token.accessToken);
-  } catch {
-    // Keep the stored binding. A timeout must not disconnect Calendar, and a
-    // refused scope must not fail the Google sign-in around this call.
+    await resolveCalendarBinding(workspaceId, clientId, token);
+  } catch (error) {
+    // Keep the stored binding and let Google sign-in finish independently.
+    if (getGoogleCalendarStatus().state !== "syncing") {
+      publishStatus({
+        state: error instanceof GoogleAuthError && error.interactive ? "reconnect" : "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+    return isGoogleCalendarConnected(readGoogleCalendarSettings(workspaceId));
   }
   const connected = isGoogleCalendarConnected(readGoogleCalendarSettings(workspaceId));
   notify();

@@ -36,6 +36,8 @@ export type GoogleStoredToken = {
 
 /** Google Calendar access limited to the calendars this app creates. */
 export const GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.app.created";
+export const GOOGLE_CALENDAR_LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+export const GOOGLE_CALENDAR_SCOPES = [GOOGLE_CALENDAR_SCOPE, GOOGLE_CALENDAR_LIST_SCOPE] as const;
 
 /** Whether a token carries a scope; unknown (older tokens) counts as no. */
 export const googleTokenHasScope = (token: GoogleStoredToken, scope: string) =>

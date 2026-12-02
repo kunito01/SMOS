@@ -24,7 +24,7 @@ import { bindGoogleServicesFromSignIn, reconnectGoogleServices } from "@/lib/int
 import { readGoogleSignInTokenRelaxed } from "@/lib/integrations/google-signin";
 import { formatLocalizedDate } from "@/lib/i18n/formatters";
 import {
-  GOOGLE_CALENDAR_SCOPE,
+  GOOGLE_CALENDAR_SCOPES,
   googleTokenOmitsScope,
   preloadGoogleIdentity
 } from "@/lib/integrations/google-auth";
@@ -368,19 +368,13 @@ export function ArchiveStorageSyncCard({ workspaceId }: ArchiveStorageSyncCardPr
   );
 
   const ensureCalendarTokenForSync = useCallback(async () => {
-    if (!calendarActive) {
-      return;
-    }
-    if (hasGoogleAccessToken(workspaceId)) {
-      return;
-    }
-    if (!signsInWithGoogle) {
+    if (!calendarActive || hasGoogleAccessToken(workspaceId) || !signsInWithGoogle) {
       return;
     }
     const token = readGoogleSignInTokenRelaxed();
     if (
       !token ||
-      googleTokenOmitsScope(token, GOOGLE_CALENDAR_SCOPE) ||
+      GOOGLE_CALENDAR_SCOPES.some((scope) => googleTokenOmitsScope(token, scope)) ||
       googleTokenOmitsScope(token, GOOGLE_DRIVE_SCOPE)
     ) {
       await reconnectGoogleServices(workspaceId);
@@ -453,17 +447,14 @@ export function ArchiveStorageSyncCard({ workspaceId }: ArchiveStorageSyncCardPr
       }
       enableGoogleCalendarPush(workspaceId);
       const token = readGoogleSignInTokenRelaxed();
-      if (
+      const binding = (
         !token ||
-        googleTokenOmitsScope(token, GOOGLE_CALENDAR_SCOPE) ||
+        calendarStatus.state === "reconnect" ||
+        GOOGLE_CALENDAR_SCOPES.some((scope) => googleTokenOmitsScope(token, scope)) ||
         googleTokenOmitsScope(token, GOOGLE_DRIVE_SCOPE)
-      ) {
-        await reconnectGoogleServices(workspaceId);
-      } else {
-        await bindGoogleServicesFromSignIn(workspaceId, token);
-      }
-      if (!hasGoogleAccessToken(workspaceId)) {
-        setNotice({ message: t("googleCalendarScopeMissing"), tone: "error" });
+      ) ? await reconnectGoogleServices(workspaceId) : await bindGoogleServicesFromSignIn(workspaceId, token);
+      if (!binding.calendar || !hasGoogleAccessToken(workspaceId)) {
+        setNotice({ message: getGoogleCalendarStatus().message || t("googleCalendarScopeMissing"), tone: "error" });
         return;
       }
       const result = await syncGoogleCalendar(workspaceId, { mode: "silent" });
@@ -960,7 +951,7 @@ await authApi.resolveActiveWorkspaceCloudConflict(resolution),
                         {t("googleCalendarTurnOff")}
                       </Button>
                     ) : null}
-                    {signsInWithGoogle && calendarPushDisabled ? (
+                    {signsInWithGoogle && (!calendarActive || calendarStatus.state === "reconnect") ? (
                       <Button
                         variant="ghost"
                         size="md"
@@ -969,7 +960,7 @@ await authApi.resolveActiveWorkspaceCloudConflict(resolution),
                         className="w-full"
                       >
                         <Link2 size={17} />
-                        {t("googleCalendarTurnOn")}
+                        {calendarStatus.state === "reconnect" ? t("googleCalendarReconnect") : t("googleCalendarTurnOn")}
                       </Button>
                     ) : null}
                   </>

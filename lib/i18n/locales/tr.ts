@@ -871,7 +871,7 @@ export const trTranslations = {
   googleCalendarStatusReconnect: "Google oturumunun süresi doldu — tek tıkla yeniden bağlanın, otomatik eşitleme devam etsin",
   googleCalendarBoundElsewhere: "Bu çalışma alanı için başka bir cihazda zaten bir Google takvimi bağlanmış; Bağlan aynı takvimi yeniden kullanır.",
   googleCalendarStatusError: "Eşitleme başarısız: {message}",
-  googleCalendarScopeNote: "SMOS yalnızca kendi oluşturduğu takvimi okur ve yazar, diğer takvimlerinize dokunmaz; örnek ve arşivlenmiş projeler gönderilmez.",
+  googleCalendarScopeNote: "SMOS, mevcut Studio Map OS takvimini bulmak için takvim listesini salt okunur olarak kullanır. Etkinlikler yalnızca bu takvimde eşitlenir. Örnek ve arşivlenmiş projeler gönderilmez.",
   googleCalendarViaSignIn: "Takvime gönderim Google oturumunuzu kullanır, ayrıca bağlanmanız gerekmez; oturum süresi dolunca tek tıkla yeniden bağlanırsınız.",
   googleCalendarTurnOn: "Takvime gönderimi aç",
   googleCalendarTurnOff: "Takvime gönderimi kapat",
