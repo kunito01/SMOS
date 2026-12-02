@@ -38,12 +38,9 @@ import { isWorkspaceSyncConflictError } from "@/lib/storage/workspace-write-guar
  * Google Calendar direct push.
  *
  * Runs entirely in the browser: Google Identity Services hands us a short-lived
- * access token, and we write project phases, deliverables, and releases into a
- * dedicated secondary calendar that SMOS creates or rediscovers by name.
- * Event ids are derived from the SMOS entity ids, so re-syncing updates in place. The
- * calendar binding lives in the synced workspace database, so every device
- * reuses the same calendar; only the OAuth token and the incremental-sync cache
- * stay on the device.
+ * access token, and we write one all-day date range per project into a dedicated
+ * secondary calendar. Each event ID is derived from the workspace and project
+ * IDs. The workspace database stores the calendar binding so devices share it.
  */
 
 export { GOOGLE_CALENDAR_SCOPE };
@@ -65,6 +62,8 @@ export type GoogleCalendarSettings = {
   lastSyncAt: string;
   /** Event id → content hash of what was last written, used for incremental sync. */
   syncedEvents: Record<string, string>;
+  /** The bound calendar has been reconciled with the one-event-per-project model. */
+  projectEventsMigrated: boolean;
   /** The user turned Calendar push off; Google sign-in must not turn it back on. */
   pushDisabled: boolean;
 };
@@ -90,6 +89,7 @@ const defaultSettings = (): GoogleCalendarSettings => ({
   autoSync: true,
   lastSyncAt: "",
   syncedEvents: {},
+  projectEventsMigrated: false,
   pushDisabled: false
 });
 
@@ -123,6 +123,7 @@ export const readGoogleCalendarSettings = (workspaceId: string): GoogleCalendarS
               )
             )
           : {},
+      projectEventsMigrated: parsed.projectEventsMigrated === true,
       pushDisabled: parsed.pushDisabled === true
     };
   } catch {
@@ -241,10 +242,9 @@ const apiFetch = async (token: string, path: string, init: RequestInit = {}, att
     }
     const retryable =
       response.status === 429 || response.status >= 500 || (response.status === 403 && RETRYABLE_REASONS.has(reason));
-    // Calendar creation has no client-supplied ID. A failed response could
-    // follow a successful insert, so the next sync must look up the name first.
-    const creatingCalendar = path === "/calendars" && init.method === "POST";
-    if (retryable && !creatingCalendar && attempt < 2) {
+    // A failed create response may follow a successful insert. The next sync
+    // checks Calendar for the resource before trying another create.
+    if (retryable && init.method !== "POST" && attempt < 2) {
       await sleep(1_200 * (attempt + 1));
       return apiFetch(token, path, init, attempt + 1);
     }
@@ -399,7 +399,7 @@ const bindCalendar = async (workspaceId: string, clientId: string, token: Stored
   writeGoogleCalendarSettings(workspaceId, {
     calendarId,
     connectedAt,
-    ...(calendarChanged ? { syncedEvents: {} } : {})
+    ...(calendarChanged ? { syncedEvents: {}, projectEventsMigrated: false } : {})
   });
 
   if (!link || link.calendarId !== calendarId) {
@@ -461,69 +461,69 @@ const sha256Hex = async (value: string) => {
 /** Google event ids must match [a-v0-9]{5,1024}; hex output fits inside that alphabet. */
 const eventIdFor = async (smosKey: string) => `smos${await sha256Hex(smosKey)}`;
 
-const buildProjectEvents = async (project: Project, workspaceId: string): Promise<CalendarEventPayload[]> => {
-  const events: CalendarEventPayload[] = [];
+const buildProjectEvent = async (project: Project, workspaceId: string): Promise<CalendarEventPayload | null> => {
+  if (!isDateKey(project.startDate) || !isDateKey(project.endDate)) {
+    return null;
+  }
+
+  const smosKey = `project:${workspaceId}:${project.id}`;
+  const endDate = project.endDate < project.startDate ? project.startDate : project.endDate;
   const projectUrl = `${window.location.origin}${withBasePath(projectPath(project.id))}`;
-  const push = async (
-    key: string,
-    summary: string,
-    description: string,
-    startDate: string,
-    endDateInclusive: string
-  ) => {
-    events.push({
-      id: await eventIdFor(key),
-      summary,
-      description: `${description}\n${projectUrl}`.trim(),
-      start: { date: startDate },
-      end: { date: nextDay(endDateInclusive < startDate ? startDate : endDateInclusive) },
-      status: "confirmed",
-      transparency: "transparent",
-      extendedProperties: { private: { smosKey: key, smosWorkspaceId: workspaceId } }
-    });
+  return {
+    id: await eventIdFor(smosKey),
+    summary: project.name,
+    description: `${project.description}\n${projectUrl}`.trim(),
+    start: { date: project.startDate },
+    end: { date: nextDay(endDate) },
+    status: "confirmed",
+    transparency: "transparent",
+    extendedProperties: { private: { smosKey, smosWorkspaceId: workspaceId } }
   };
-
-  for (const phase of project.phases) {
-    if (isDateKey(phase.startDate) && isDateKey(phase.endDate)) {
-      await push(
-        `phase:${phase.id}`,
-        `${project.name} · ${phase.name || "Phase"}`,
-        phase.description || "",
-        phase.startDate,
-        phase.endDate
-      );
-    }
-    for (const deliverable of phase.deliverables) {
-      // Timeline phases carry a blank placeholder deliverable; only named ones are real milestones.
-      if (deliverable.title.trim() && isDateKey(deliverable.dueDate)) {
-        await push(
-          `deliverable:${deliverable.id}`,
-          `📦 ${deliverable.title.trim()} · ${project.name}`,
-          deliverable.description || "",
-          deliverable.dueDate,
-          deliverable.dueDate
-        );
-      }
-    }
-  }
-
-  for (const version of project.versions ?? []) {
-    if (isDateKey(version.releaseDate)) {
-      await push(
-        `release:${version.id}`,
-        `🚀 ${version.name} · ${project.name}`,
-        version.summary || "",
-        version.releaseDate,
-        version.releaseDate
-      );
-    }
-  }
-
-  return events;
 };
 
 const hashEvent = (event: Pick<CalendarEventPayload, "summary" | "description" | "start" | "end">, workspaceId: string) =>
   JSON.stringify([event.summary, event.description, event.start.date, event.end.date, workspaceId]);
+
+const isMissingCalendarEvent = (error: unknown) =>
+  error instanceof GoogleCalendarApiError && (error.status === 404 || error.status === 410);
+
+const readCalendarEvent = async (token: string, eventPath: string) => {
+  try {
+    return (await apiFetch(token, `${eventPath}?fields=extendedProperties`)) as {
+      extendedProperties?: { private?: { smosWorkspaceId?: string } };
+    };
+  } catch (error) {
+    if (isMissingCalendarEvent(error)) {
+      return null;
+    }
+    throw error;
+  }
+};
+
+const writeCalendarEvent = async (token: string, calendarPath: string, event: CalendarEventPayload) => {
+  const { id, ...changes } = event;
+  const eventPath = `${calendarPath}/${encodeURIComponent(id)}`;
+  let existing = await readCalendarEvent(token, eventPath);
+  if (!existing) {
+    try {
+      await apiFetch(token, calendarPath, { method: "POST", body: JSON.stringify(event) });
+      return;
+    } catch (error) {
+      if (!(error instanceof GoogleCalendarApiError) || error.status !== 409) {
+        throw error;
+      }
+      // Another sync may have inserted it, or Google may still reserve the ID
+      // of a cancelled event. Check ownership before updating that ID.
+      existing = await readCalendarEvent(token, eventPath);
+    }
+  }
+
+  const owner = existing?.extendedProperties?.private?.smosWorkspaceId;
+  if (owner && owner !== event.extendedProperties.private.smosWorkspaceId) {
+    throw new Error("This Google Calendar event belongs to another SMOS workspace");
+  }
+  await apiFetch(token, eventPath, { method: "PATCH", body: JSON.stringify(changes) });
+};
 
 /** Recover this workspace's cache without claiming events synced by another workspace. */
 const readCalendarEventHashes = async (token: string, calendarPath: string, workspaceId: string) => {
@@ -534,17 +534,24 @@ const readCalendarEventHashes = async (token: string, calendarPath: string, work
       maxResults: "2500",
       showDeleted: "false",
       privateExtendedProperty: `smosWorkspaceId=${workspaceId}`,
-      fields: "nextPageToken,items(id,summary,description,start,end)"
+      fields: "nextPageToken,items(id,summary,description,start,end,extendedProperties(private))"
     });
     if (pageToken) {
       query.set("pageToken", pageToken);
     }
     const page = (await apiFetch(token, `${calendarPath}?${query.toString()}`)) as {
-      items?: { id?: string; summary?: string; description?: string; start?: { date?: string }; end?: { date?: string } }[];
+      items?: {
+        id?: string;
+        summary?: string;
+        description?: string;
+        start?: { date?: string };
+        end?: { date?: string };
+        extendedProperties?: { private?: { smosWorkspaceId?: string } };
+      }[];
       nextPageToken?: string;
     };
     for (const item of page.items ?? []) {
-      if (item.id?.startsWith("smos")) {
+      if (item.id?.startsWith("smos") && item.extendedProperties?.private?.smosWorkspaceId === workspaceId) {
         found[item.id] = hashEvent({
           summary: item.summary ?? "",
           description: item.description ?? "",
@@ -639,15 +646,19 @@ const runSync = async (
       if (project.isExample || project.archivedAt) {
         continue;
       }
-      for (const event of await buildProjectEvents(project, workspaceId)) {
+      const event = await buildProjectEvent(project, workspaceId);
+      if (event) {
         desired.set(event.id, event);
       }
     }
 
-    const localCache = calendarChanged ? {} : readGoogleCalendarSettings(workspaceId).syncedEvents;
-    const previous = Object.keys(localCache).length
-      ? { ...localCache }
-      : await readCalendarEventHashes(token.accessToken, calendarPath, workspaceId);
+    const syncSettings = readGoogleCalendarSettings(workspaceId);
+    // The old cache may be incomplete or predate workspace ownership markers.
+    // Reconcile from Google on migration so cleanup only touches owned events.
+    const reconcile = calendarChanged || !syncSettings.projectEventsMigrated || !Object.keys(syncSettings.syncedEvents).length;
+    const previous = reconcile
+      ? await readCalendarEventHashes(token.accessToken, calendarPath, workspaceId)
+      : syncSettings.syncedEvents;
     const next: Record<string, string> = {};
     const failures: string[] = [];
 
@@ -658,30 +669,7 @@ const runSync = async (
         continue;
       }
       try {
-        try {
-          await apiFetch(token.accessToken, calendarPath, { method: "POST", body: JSON.stringify(event) });
-        } catch (error) {
-          if (error instanceof GoogleCalendarApiError && error.status === 409) {
-            const eventPath = `${calendarPath}/${id}`;
-            const existing = (await apiFetch(token.accessToken, `${eventPath}?fields=extendedProperties`).catch((lookupError) => {
-              if (lookupError instanceof GoogleCalendarApiError && (lookupError.status === 404 || lookupError.status === 410)) {
-                return null;
-              }
-              throw lookupError;
-            })) as { extendedProperties?: { private?: { smosWorkspaceId?: string } } } | null;
-            const owner = existing?.extendedProperties?.private?.smosWorkspaceId;
-            if (owner && owner !== workspaceId) {
-              throw new Error("This Google Calendar event belongs to another SMOS workspace");
-            }
-            // PATCH leaves Google's sequence number alone and un-cancels an event the user removed.
-            await apiFetch(token.accessToken, eventPath, {
-              method: "PATCH",
-              body: JSON.stringify(event)
-            });
-          } else {
-            throw error;
-          }
-        }
+        await writeCalendarEvent(token.accessToken, calendarPath, event);
         next[id] = hash;
         // Persist progress as we go so an interrupted sync never re-creates what already landed.
         writeGoogleCalendarSettings(workspaceId, { syncedEvents: { ...previous, ...next } });
@@ -693,26 +681,36 @@ const runSync = async (
       }
     }
 
-    for (const id of Object.keys(previous)) {
+    const writesSucceeded = failures.length === 0;
+    for (const [id, hash] of Object.entries(previous)) {
       if (desired.has(id)) {
+        continue;
+      }
+      // Keep the previous schedule if its replacement did not reach Google.
+      if (!writesSucceeded) {
+        next[id] = hash;
         continue;
       }
       try {
         await apiFetch(token.accessToken, `${calendarPath}/${id}`, { method: "DELETE" });
       } catch (error) {
-        if (error instanceof GoogleCalendarApiError && (error.status === 404 || error.status === 410)) {
+        if (isMissingCalendarEvent(error)) {
           continue;
         }
         if (error instanceof GoogleCalendarApiError && error.status === 401) {
           throw error;
         }
         // Keep the id so the next run retries the deletion.
-        next[id] = previous[id];
+        next[id] = hash;
         failures.push(id);
       }
     }
 
-    writeGoogleCalendarSettings(workspaceId, { syncedEvents: next, lastSyncAt: new Date().toISOString() });
+    writeGoogleCalendarSettings(workspaceId, {
+      syncedEvents: next,
+      projectEventsMigrated: failures.length === 0 || syncSettings.projectEventsMigrated,
+      lastSyncAt: new Date().toISOString()
+    });
     const status: GoogleCalendarStatus = failures.length
       ? {
           state: "error",
@@ -765,9 +763,8 @@ let inFlight: Promise<GoogleCalendarStatus> | null = null;
 let pendingMode: SyncMode | null = null;
 
 /**
- * Pushes every project phase, deliverable, and release into the connected
- * calendar, updating changed events and deleting ones that disappeared. A
- * request that arrives mid-run queues one follow-up run so nothing is dropped.
+ * Pushes one date range per project, updating changes and pruning superseded
+ * events. A request that arrives mid-run queues one follow-up run.
  */
 export const syncGoogleCalendar = (
   workspaceId: string,
