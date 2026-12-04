@@ -15,7 +15,7 @@ import {
   translateDomainLabel
 } from "@/lib/i18n/domain-labels";
 import type { TranslationKey } from "@/lib/i18n/translations";
-import type { Project, ProjectGroup } from "@/lib/types";
+import type { Company, Project, ProjectGroup } from "@/lib/types";
 import { cn } from "@/lib/utils/cn";
 import { canonicalDeviceLabel } from "@/lib/utils/device-label";
 import { MAX_UPLOAD_IMAGE_BYTES } from "@/lib/utils/image-upload";
@@ -23,6 +23,7 @@ import { MAX_UPLOAD_IMAGE_BYTES } from "@/lib/utils/image-upload";
 type ProjectBasicsEditModalProps = {
   open: boolean;
   project: Project;
+  companies: Company[];
   groups: ProjectGroup[];
   t: (key: TranslationKey) => string;
   onClose: () => void;
@@ -38,6 +39,7 @@ const fieldLabelClass = "text-xs font-black uppercase text-muted";
 export function ProjectBasicsEditModal({
   open,
   project,
+  companies,
   groups,
   t,
   onClose,
@@ -47,6 +49,7 @@ export function ProjectBasicsEditModal({
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description);
   const [coverImage, setCoverImage] = useState(project.coverImage);
+  const [companyId, setCompanyId] = useState(project.companyId);
   const [groupId, setGroupId] = useState(project.groupId);
   const [codingDevice, setCodingDevice] = useState(canonicalDeviceLabel(project.codingDevice ?? ""));
   const [deviceOptions, setDeviceOptions] = useState<string[]>([]);
@@ -61,6 +64,7 @@ export function ProjectBasicsEditModal({
     setName(project.name);
     setDescription(project.description);
     setCoverImage(project.coverImage);
+    setCompanyId(companies.some((company) => company.id === project.companyId) ? project.companyId : "");
     setGroupId(groups.some((group) => group.id === project.groupId) ? project.groupId : "");
     setCodingDevice(canonicalDeviceLabel(project.codingDevice ?? ""));
     setError("");
@@ -78,7 +82,7 @@ export function ProjectBasicsEditModal({
     return () => {
       cancelled = true;
     };
-  }, [groups, open, project]);
+  }, [companies, groups, open, project]);
 
   if (!open) {
     return null;
@@ -116,7 +120,7 @@ export function ProjectBasicsEditModal({
 
   const save = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!name.trim() || !description.trim()) {
+    if (saving || !name.trim()) {
       return;
     }
 
@@ -126,6 +130,7 @@ export function ProjectBasicsEditModal({
       name: name.replace(/\s*\n\s*/g, "\n").trim(),
       description,
       coverImage,
+      ...(companyId && companyId !== project.companyId ? { companyId } : {}),
       groupId,
       codingDevice: canonicalDeviceLabel(codingDevice.trim())
     };
@@ -181,6 +186,24 @@ export function ProjectBasicsEditModal({
                   onChange={(event) => setName(event.target.value)}
                   placeholder={t("projectNamePlaceholder")}
                 />
+              </label>
+
+              <label className="grid gap-2">
+                <span className={fieldLabelClass}>{t("navCompanies")}</span>
+                <Select
+                  aria-label={t("navCompanies")}
+                  className={inputClass}
+                  value={companyId}
+                  onChange={(event) => setCompanyId(event.target.value)}
+                  disabled={!companies.length}
+                >
+                  <option value="" disabled>{t("chooseCompany")}</option>
+                  {companies.map((company) => (
+                    <option key={company.id} value={company.id}>
+                      {formatDemoEntityName(company.name, company.id, "company", t)}
+                    </option>
+                  ))}
+                </Select>
               </label>
 
               <div className="grid gap-2">
@@ -291,7 +314,7 @@ export function ProjectBasicsEditModal({
             <X size={17} />
             {t("cancel")}
           </Button>
-          <Button type="submit" size="md" disabled={saving || !name.trim() || !description.trim()}>
+          <Button type="submit" size="md" disabled={saving || !name.trim()}>
             <Save size={17} />
             {saving ? t("loading") : t("saveProjectBasics")}
           </Button>

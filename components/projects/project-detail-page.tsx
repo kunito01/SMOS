@@ -58,7 +58,7 @@ import {
   translateDomainLabel
 } from "@/lib/i18n/domain-labels";
 import { formatLocalizedDate } from "@/lib/i18n/formatters";
-import type { Project, ProjectGroup, ProjectStatus, ProjectVersion, ReleasePlatform } from "@/lib/types";
+import type { Company, Project, ProjectGroup, ProjectStatus, ProjectVersion, ReleasePlatform } from "@/lib/types";
 import { projectCostsPath } from "@/lib/utils/app-routes";
 import { canonicalDeviceLabel } from "@/lib/utils/device-label";
 import { cn } from "@/lib/utils/cn";
@@ -71,9 +71,8 @@ import { buildReportChromeLabels } from "@/lib/utils/report-share-common";
 type ProjectDetailData = {
   costSummary: ProjectCostSummary;
   project: Project;
+  companies: Company[];
   groups: ProjectGroup[];
-  /** Logo of the project's brand; undefined when the brand has none or is gone. */
-  brandLogo?: string;
 };
 
 const phaseTone = {
@@ -145,21 +144,14 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const [statusSaving, setStatusSaving] = useState<ProjectStatus | null>(null);
   const [reportPreview, setReportPreview] = useState<{ html: string; fileName: string; eyebrow: string } | null>(null);
 
-  const fetchBrandLogo = async (companyId: string) =>
-    companyId
-      ? companiesApi
-          .getCompany(companyId)
-          .then((company) => company.logoImage)
-          .catch(() => undefined)
-      : undefined;
-
   const loadProject = async () => {
-    const [project, groups, costSummary] = await Promise.all([
+    const [project, companies, groups, costSummary] = await Promise.all([
       projectsApi.getProject(projectId),
+      companiesApi.listCompanies(),
       groupsApi.listGroups(),
       costsApi.getProjectCostSummary(projectId, displayCurrency, exchangeRateSnapshot)
     ]);
-    setData({ project, groups, costSummary, brandLogo: await fetchBrandLogo(project.companyId) });
+    setData({ project, companies, groups, costSummary });
   };
 
   useEffect(() => {
@@ -170,15 +162,15 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
     let isMounted = true;
 
     async function load() {
-      const [project, groups, costSummary] = await Promise.all([
+      const [project, companies, groups, costSummary] = await Promise.all([
         projectsApi.getProject(projectId),
+        companiesApi.listCompanies(),
         groupsApi.listGroups(),
         costsApi.getProjectCostSummary(projectId, displayCurrency, exchangeRateSnapshot)
       ]);
-      const brandLogo = await fetchBrandLogo(project.companyId);
 
       if (isMounted) {
-        setData({ project, groups, costSummary, brandLogo });
+        setData({ project, companies, groups, costSummary });
       }
     }
 
@@ -224,6 +216,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
   const officialTestflightRenewals = data?.project
     ? findProjectReleaseVersion(data.project, "official")?.testflightRenewals ?? []
     : [];
+  const company = data?.companies.find((item) => item.id === data.project.companyId);
   const group = data?.groups.find((item) => item.id === data.project.groupId);
   const currentPhase = data?.project.phases.find((phase) => phase.id === data.project.currentPhaseId);
   const projectDeliverables = data?.project.phases.flatMap((phase) => phase.deliverables) ?? [];
@@ -603,7 +596,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
               <ImageCard
                 imageUrl={data.project.coverImage}
                 title={projectDisplayName}
-                logoUrl={data.brandLogo}
+                logoUrl={company?.logoImage}
                 meta={group ? getProjectGroupDisplayName(group, language, t) : ""}
                 heightClassName="h-[31rem] min-h-0 shrink-0"
                 className="min-w-0 [&>div.relative>h3]:max-w-56 [&>div.relative>h3]:text-2xl [&>div.relative>h3]:leading-none [&>div.relative>p]:text-sm"
@@ -828,6 +821,7 @@ export function ProjectDetailPage({ projectId }: { projectId: string }) {
             <ProjectBasicsEditModal
               open={basicsOpen}
               project={data.project}
+              companies={data.companies}
               groups={data.groups}
               t={t}
               onClose={() => setBasicsOpen(false)}

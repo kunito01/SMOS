@@ -85,6 +85,7 @@ export type ProjectBasicsInput = {
   name: string;
   description: string;
   coverImage?: string;
+  companyId?: string;
   groupId: string;
   /** Empty string clears the stored device. */
   codingDevice?: string;
@@ -618,15 +619,25 @@ export async function updateProjectBasics(projectId: string, input: ProjectBasic
     mockDatabase.projects.find((item) => item.id === projectId),
     `Project not found: ${projectId}`
   );
+  const companyId = input.companyId?.trim();
   const groupId = input.groupId.trim();
 
+  if (companyId !== undefined && !mockDatabase.companies.some((company) => company.id === companyId)) {
+    throw new Error(`Organization not found: ${companyId}`);
+  }
   if (groupId && !mockDatabase.groups.some((group) => group.id === groupId)) {
     throw new Error(`Project group not found: ${groupId}`);
+  }
+  if (input.coverImage) {
+    assertUploadedImageWithinLimit(input.coverImage);
   }
 
   markProjectAsPopulated(project);
   project.name = input.name.trim() || project.name;
   project.description = input.description.trim() || project.description;
+  if (companyId !== undefined) {
+    project.companyId = companyId;
+  }
   project.groupId = groupId;
 
   if (input.codingDevice !== undefined) {
@@ -640,7 +651,6 @@ export async function updateProjectBasics(projectId: string, input: ProjectBasic
   }
 
   if (input.coverImage) {
-    assertUploadedImageWithinLimit(input.coverImage);
     project.coverImage = input.coverImage;
   }
 
